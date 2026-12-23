@@ -35,21 +35,19 @@ export interface DmarcFeedback {
   };
 }
 
+interface AuthResult<T extends string> {
+  domain?: string;
+  result?: T;
+}
+
 type Disposition = (typeof rptrecord.disposition.enumValues)[number];
 
 type DkimAlignment = (typeof rptrecord.dkim_align.enumValues)[number];
 type DkimResult = (typeof rptrecord.dkimresult.enumValues)[number];
 interface DmarcRecord {
   auth_results: {
-    dkim?: {
-      domain: string;
-      result: DkimResult;
-      selector?: string;
-    };
-    spf: {
-      domain: string;
-      result: SpfResult;
-    };
+    dkim?: Repeated<AuthResult<DkimResult> & { selector?: string }>;
+    spf?: Repeated<AuthResult<SpfResult>>;
   };
   identifiers: {
     header_from: string;
@@ -57,13 +55,15 @@ interface DmarcRecord {
   row: {
     count: number;
     policy_evaluated: {
-      disposition: Disposition;
+      disposition?: Disposition;
       dkim?: DkimAlignment;
+      reason?: Repeated<{ type: string }>;
       spf?: SpfAlignment;
     };
     source_ip: string;
   };
 }
+type Repeated<T> = T | T[];
 type SpfAlignment = (typeof rptrecord.spf_align.enumValues)[number];
 type SpfResult = (typeof rptrecord.spfresult.enumValues)[number];
 
@@ -136,56 +136,61 @@ export const storeReportInDatabase = async (
   return results.insertId;
 };
 
+// The reader's VARCHAR(255) summaries are bounded; raw_xml retains every entry.
+function joinReaderEntries(entries: (string | undefined)[]): string | null {
+  let joined = "";
+  let remaining = 255;
+  for (const entry of entries) {
+    if (!entry) continue;
+    const part = `${joined ? "/" : ""}${entry}`;
+    // eslint-disable-next-line @typescript-eslint/no-misused-spread -- VARCHAR counts code points.
+    const length = [...part].length;
+    if (length > remaining) continue;
+    joined += part;
+    remaining -= length;
+  }
+  return joined || null;
+}
+
+// dmarcts stores slash-separated domains and one result per mechanism.
+function summarize<T extends string>(checks: Repeated<AuthResult<T>> | undefined, values: readonly T[]) {
+  const entries = [checks ?? []].flat();
+  const results = new Set<string | undefined>(entries.map((entry) => entry.result));
+  const unanimous = results.size === 1 ? entries[0]?.result : undefined;
+  const result = results.has("pass") ? "pass" : unanimous;
+  return {
+    domain: joinReaderEntries(entries.map((entry) => entry.domain)),
+    result: values.find((choice) => choice === result) ?? "unknown",
+  } as const;
+}
+
 export const processRecords = async (
   reportSerial: number,
   records: DmarcFeedback["feedback"],
   tx: Pick<typeof database, "insert">,
 ): Promise<void> => {
-  const ipv4Records = [];
-  const ipv6Records = [];
-
-  for (const record of [records.record].flat()) {
-    // console.log(`Processing ${JSON.stringify(record)}`);
-
-    const ipInfo = ipaddr.parse(record.row.source_ip);
-    if (ipInfo.kind() === "ipv4") {
-      ipv4Records.push({
-        disposition: record.row.policy_evaluated.disposition,
-        dkim_align: record.row.policy_evaluated.dkim ?? "unknown",
-        dkimdomain: record.auth_results.dkim?.domain ?? null,
-        dkimresult: record.auth_results.dkim?.result ?? null,
-        identifier_hfrom: record.identifiers.header_from,
-        ip: sql`INET_ATON(${record.row.source_ip})`,
-        rcount: record.row.count,
-        reason: null,
-        serial: reportSerial,
-        spf_align: record.row.policy_evaluated.spf ?? "unknown",
-        spfdomain: record.auth_results.spf.domain,
-        spfresult: record.auth_results.spf.result,
-      });
-    } else {
-      ipv6Records.push({
-        disposition: record.row.policy_evaluated.disposition,
-        dkim_align: record.row.policy_evaluated.dkim ?? "unknown",
-        dkimdomain: record.auth_results.dkim?.domain ?? null,
-        dkimresult: record.auth_results.dkim?.result ?? null,
-        identifier_hfrom: record.identifiers.header_from,
-        ip6: sql`INET6_ATON(${record.row.source_ip})`,
-        rcount: record.row.count,
-        reason: null,
-        serial: reportSerial,
-        spf_align: record.row.policy_evaluated.spf ?? "unknown",
-        spfdomain: record.auth_results.spf.domain,
-        spfresult: record.auth_results.spf.result,
-      });
-    }
-  }
-
-  for (const rows of [ipv4Records, ipv6Records]) {
-    if (rows.length > 0) {
-      await tx.insert(rptrecord).values(rows);
-    }
-  }
+  const rows = [records.record].flat().map(({ auth_results, identifiers, row }) => {
+    const policy = row.policy_evaluated;
+    const dkim = summarize(auth_results.dkim, rptrecord.dkimresult.enumValues);
+    const spf = summarize(auth_results.spf, rptrecord.spfresult.enumValues);
+    const ipv4 = ipaddr.parse(row.source_ip).kind() === "ipv4";
+    return {
+      disposition: rptrecord.disposition.enumValues.find((v) => v === policy.disposition) ?? "unknown" as const,
+      dkim_align: rptrecord.dkim_align.enumValues.find((v) => v === policy.dkim) ?? "unknown" as const,
+      dkimdomain: dkim.domain,
+      dkimresult: dkim.result,
+      identifier_hfrom: identifiers.header_from,
+      ip: ipv4 ? sql`INET_ATON(${row.source_ip})` : undefined,
+      ip6: ipv4 ? undefined : sql`INET6_ATON(${row.source_ip})`,
+      rcount: row.count,
+      reason: joinReaderEntries([policy.reason ?? []].flat().map(({ type }) => type)),
+      serial: reportSerial,
+      spf_align: rptrecord.spf_align.enumValues.find((v) => v === policy.spf) ?? "unknown" as const,
+      spfdomain: spf.domain,
+      spfresult: spf.result,
+    };
+  });
+  await tx.insert(rptrecord).values(rows);
 };
 
 async function importReport(xml: string) {
