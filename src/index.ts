@@ -217,7 +217,7 @@ const index = async (event: AWSLambda.S3Event): Promise<void> => {
     // Parse the email
     const parsedMessage = await parseEmail(email);
 
-    let xml: string[] = [];
+    const xml: string[] = [];
     // Process the attachments, get a string returned
     for (const attachment of parsedMessage.attachments) {
       if (
@@ -231,7 +231,10 @@ const index = async (event: AWSLambda.S3Event): Promise<void> => {
         attachment.contentType === "application/x-zip-compressed"
       ) {
         // zip files
-        xml = await unzipFile(attachment.content);
+        const entries = await unzipFile(attachment.content);
+        for (const singleXml of entries) {
+          xml.push(singleXml);
+        }
       } else {
         throw new Error(`Invalid Content Type: ${attachment.contentType}`);
       }
