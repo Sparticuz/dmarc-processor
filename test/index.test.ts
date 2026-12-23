@@ -4,54 +4,72 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 import { getStringFromS3 } from "../src/aws.s3.js";
 import processMail from "../src/index.js";
-import { report, rptrecord } from "../src/schema.js";
 
-const { insert, values, where } = vi.hoisted(() => {
-  const values = vi.fn();
-  return { insert: vi.fn(() => ({ values })), values, where: vi.fn() };
-});
+const { query, release } = vi.hoisted(() => ({
+  query: vi.fn<({ sql }: { sql: string }, parameters: unknown[]) => unknown>(),
+  release: vi.fn(),
+}));
 
 vi.mock("../src/aws.s3.js", () => ({ getStringFromS3: vi.fn() }));
-vi.mock("../src/database.drizzle.js", () => ({
-  pool: { insert, select: () => ({ from: () => ({ where }) }) },
+vi.mock("mysql2/promise", () => ({
+  createPool: () => ({
+    getConnection: () => ({ query, release }),
+    query: (options: { sql: string }, parameters: unknown[]) => {
+      if (!options.sql.startsWith("select")) throw new Error("write outside transaction");
+      return query(options, parameters);
+    },
+  }),
 }));
 
 const event = {
   Records: [{ s3: { bucket: { name: "fixture-bucket" }, object: { key: "fixture" } } }],
 } as AWSLambda.S3Event;
 
-beforeEach(() => {
+const statements = () => query.mock.calls.map(([{ sql }]) => sql.split(" ", 1)[0]);
+
+beforeEach(async () => {
   vi.clearAllMocks();
-  where.mockResolvedValue([]);
-  values.mockResolvedValue([{ insertId: 42 }]);
+  vi.mocked(getStringFromS3).mockResolvedValue(await readFile("test/payloads/zipMime", "utf8"));
+  query.mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 42 }]);
 });
 
 test.each([
-  ["gzip", readFile("test/payloads/gzipMime", "utf8"), "Yahoo"],
-  ["zip", readFile("test/payloads/zipMime", "utf8"), "google.com"],
-])("processes a %s fixture through the S3 handler", async (_format, fixture, org) => {
-  vi.mocked(getStringFromS3).mockResolvedValue(await fixture);
-
+  ["gzip", "Yahoo"],
+  ["zip", "google.com"],
+])("processes a %s fixture through the S3 handler", async (format, org) => {
+  if (format === "gzip") vi.mocked(getStringFromS3).mockResolvedValue(await readFile("test/payloads/gzipMime", "utf8"));
   await processMail(event);
-
   expect(getStringFromS3).toHaveBeenCalledExactlyOnceWith("fixture-bucket", "fixture");
-  expect(insert).toHaveBeenNthCalledWith(1, report);
-  expect(insert).toHaveBeenNthCalledWith(2, rptrecord);
-  expect(values).toHaveBeenNthCalledWith(1, expect.objectContaining({ org }));
-  expect(values).toHaveBeenNthCalledWith(
-    2,
-    expect.arrayContaining([expect.objectContaining({ serial: 42 })]),
-  );
-  const stored = values.mock.calls[0]?.[0] as { raw_xml: string };
-  expect(gunzipSync(Buffer.from(stored.raw_xml, "base64")).toString()).toContain("<feedback>");
+  const inserts = query.mock.calls.filter(([{ sql }]) => sql.startsWith("insert"));
+  expect(inserts).toHaveLength(2);
+  const [header, detail] = inserts;
+  expect(header?.[0].sql).toContain("insert into `report`");
+  expect(header?.[1]).toContain(org);
+  expect(detail?.[0].sql).toContain("insert into `rptrecord`");
+  expect(detail?.[0].sql).toContain("INET_ATON(?)");
+  expect(detail?.[1]).toContain(42);
+  const raw = header?.[1].find((v) => typeof v === "string" && v.startsWith("H4sI"));
+  const xml = gunzipSync(Buffer.from(String(raw), "base64")).toString();
+  expect(xml).toContain("<feedback>");
 });
 
-test("does not write a report already found by the database lookup", async () => {
-  vi.mocked(getStringFromS3).mockResolvedValue(await readFile("test/payloads/zipMime", "utf8"));
-  where.mockResolvedValue([{ serial: 42 }]);
-
+test("skips reports found by the database lookup", async () => {
+  query.mockImplementation(({ sql }) => sql.startsWith("select") ? [[[42]]] : [{}]);
   await processMail(event);
+  expect(statements()).toEqual(["select"]);
+});
 
-  expect(where).toHaveBeenCalledOnce();
-  expect(insert).not.toHaveBeenCalled();
+test("rolls back a failed detail write and commits the report on retry", async () => {
+  query.mockImplementation(({ sql }) => {
+    if (sql.startsWith("insert into `rptrecord`")) throw new Error("detail failed");
+    return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
+  });
+  await expect(processMail(event)).rejects.toMatchObject({ cause: new Error("detail failed") });
+  expect(statements()).toEqual(["select", "begin", "insert", "insert", "rollback"]);
+  expect(release).toHaveBeenCalledOnce();
+  query.mockClear().mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 43 }]);
+  await processMail(event);
+  expect(statements()).toEqual(["select", "begin", "insert", "insert", "commit"]);
+  expect(query.mock.calls[3]?.[1]).toContain(43);
+  expect(release).toHaveBeenCalledTimes(2);
 });
