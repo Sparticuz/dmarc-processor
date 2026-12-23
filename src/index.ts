@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 // This is actually a package name
 // eslint-disable-next-line n/no-missing-import
 import ipaddr from "ipaddr.js";
@@ -6,7 +6,7 @@ import ipaddr from "ipaddr.js";
 import { getStringFromS3 } from "./aws.s3.js";
 import { compressString, gunzipFile, unzipFile } from "./compression.js";
 import { pool as database } from "./database.drizzle.js";
-import { parseEmail, parseXml } from "./parser.js";
+import { parseEmail, parseLegacyReportKey, parseXml, reportKey } from "./parser.js";
 import { report, rptrecord } from "./schema.js";
 
 enum ALLOWED_DISPOSITION {
@@ -103,16 +103,50 @@ interface DmarcRecord {
   };
 }
 
-export const checkIfAlreadyStored = async (
-  reportid: string,
-): Promise<boolean> => {
+const matchesReportKey = ([domain, org, id]: ReturnType<typeof reportKey>) =>
+  and(eq(report.domain, domain), eq(report.org, org), eq(report.reportid, id));
+
+const isSameReportKey = (key: ReturnType<typeof reportKey>, [domain, org, id]: ReturnType<typeof reportKey>) =>
+  key[0] === domain && key[1] === org && key[2] === id;
+
+export const checkIfAlreadyStored = async (feedback: DmarcFeedback["feedback"]): Promise<boolean> => {
   const result = await database
-    .select()
+    .select({ serial: report.serial })
     .from(report)
-    .where(eq(report.reportid, reportid));
+    .where(matchesReportKey(reportKey(feedback)));
 
   return result.length > 0;
 };
+
+async function isStoredUnderLegacyKey(feedback: DmarcFeedback["feedback"], xml: string): Promise<boolean> {
+  const exact = reportKey(feedback);
+  const legacy = parseLegacyReportKey(xml);
+  if (isSameReportKey(legacy, exact)) return false;
+
+  const [candidate, extra] = await database
+    .select({ domain: report.domain, org: report.org, rawXml: report.raw_xml, reportid: report.reportid })
+    .from(report)
+    .where(matchesReportKey(legacy))
+    .limit(2);
+  if (!candidate) return false;
+
+  try {
+    if (extra || !candidate.rawXml) throw new Error("Missing or ambiguous raw XML");
+    const compressed = Buffer.from(candidate.rawXml, "base64");
+    if (compressed.toString("base64") !== candidate.rawXml) throw new Error("Invalid base64");
+    const storedXml = await gunzipFile(compressed);
+    const stored = reportKey(parseXml(storedXml, true).feedback);
+    if (stored.some((part) => typeof part !== "string" || !part)) throw new Error("Invalid stored report key");
+    const rowKey = [candidate.domain, candidate.org, candidate.reportid] as const;
+    if (!isSameReportKey(parseLegacyReportKey(storedXml), rowKey)) {
+      throw new Error("Stored XML does not match the legacy key");
+    }
+    // SQL already matched uncoerced fields using the database collation.
+    return stored.every((part, i) => part === exact[i] || (part === rowKey[i] && exact[i] === legacy[i]));
+  } catch {
+    throw new Error("Cannot verify legacy DMARC report identity");
+  }
+}
 
 export const storeReportInDatabase = async (
   record: DmarcFeedback["feedback"],
@@ -197,7 +231,7 @@ export const processRecords = async (
 
 async function importReport(xml: string) {
   const { feedback } = parseXml(xml);
-  if (await checkIfAlreadyStored(feedback.report_metadata.report_id)) return;
+  if (await checkIfAlreadyStored(feedback) || await isStoredUnderLegacyKey(feedback, xml)) return;
   await database.transaction(async (tx) => {
     const reportSerial = await storeReportInDatabase(feedback, xml, tx);
     await processRecords(reportSerial, feedback, tx);
