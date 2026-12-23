@@ -160,3 +160,57 @@ test("rolls back a failed detail write and commits the report on retry", async (
   expect(query.mock.calls[3]?.[1]).toContain(43);
   expect(release).toHaveBeenCalledTimes(2);
 });
+
+// Storage contract: techsneeze/dmarcts-report-parser and dmarcts-report-viewer.
+test.each([
+  ["ordinary", false],
+  ["overflowing", true],
+])("stores reader-compatible values and full XML for %s result lists", async (_, overflow) => {
+  const a = `${"a".repeat(63)}.${"a".repeat(63)}`;
+  const b = `𠮷${"b".repeat(62)}.${"b".repeat(63)}`;
+  const forwarded = Array.from<string>({ length: overflow ? 25 : 1 }).fill("forwarded");
+  const reasons = [...forwarded, "local_policy", ...(overflow ? ["other"] : [])];
+  query.mockImplementation(({ sql }, parameters) => {
+    if (sql.startsWith("insert into `rptrecord`")) {
+      for (const [column, value] of [["dkimdomain", parameters[2]], ["reason", parameters[7]], ["spfdomain", parameters[10]]] as const) {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- VARCHAR counts code points.
+        if (typeof value === "string" && [...value].length > 255) {
+          throw new Error(`Data too long for column '${column}'`);
+        }
+      }
+    }
+    return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
+  });
+  const xml = `<feedback>
+    <report_metadata><org_name>Example</org_name><report_id>000123</report_id>
+      <date_range><begin>1704067200</begin><end>1704153599</end></date_range></report_metadata>
+    <policy_published><domain>example.org</domain><p>reject</p></policy_published>
+    <record><row><source_ip>2001:db8::1</source_ip><count>17</count>
+      <policy_evaluated><disposition>none</disposition><dkim>fail</dkim><spf>fail</spf>
+        ${reasons.map((type) => `<reason><type>${type}</type></reason>`).join("")}
+      </policy_evaluated></row><identifiers><header_from>example.org</header_from></identifiers>
+      <auth_results>
+        ${overflow ? `<dkim><domain>${a}</domain><result>fail</result></dkim>` : ""}
+        <dkim><domain>${overflow ? b : "a.example"}</domain><result>fail</result></dkim>
+        <dkim><domain>b.example</domain><result>pass</result></dkim>
+        ${overflow ? `<spf><domain>${b}</domain><result>fail</result></spf>` : ""}
+        <spf><domain>${overflow ? a : "c.example"}</domain><result>fail</result></spf>
+        <spf><domain>d.example</domain><result>softfail</result></spf>
+      </auth_results></record></feedback>`;
+  vi.mocked(getStringFromS3).mockResolvedValue([
+    "Content-Type: application/gzip", "Content-Disposition: attachment; filename=report.gz",
+    "Content-Transfer-Encoding: base64", "", gzipSync(xml).toString("base64"),
+  ].join("\r\n"));
+  await processMail(event);
+  const [header, detail] = query.mock.calls.slice(3);
+  expect(header?.[1]).toContain("000123");
+  const encoded = header?.[1].find((v) => typeof v === "string" && v.startsWith("H4sI"));
+  expect(gunzipSync(Buffer.from(String(encoded), "base64")).toString()).toBe(xml);
+  expect(detail?.[0].sql).toContain("INET6_ATON(?)");
+  expect(detail?.[1]).toEqual([
+    "none", "fail", overflow ? `${a}/${b}` : "a.example/b.example", "pass", "example.org", "2001:db8::1", 17,
+    [...forwarded, overflow ? "other" : "local_policy"].join("/"),
+    42, "fail", overflow ? `${b}/${a}` : "c.example/d.example", "unknown",
+  ]);
+  expect(statements()).toEqual(["select", "select", "begin", "insert", "insert", "commit"]);
+});
