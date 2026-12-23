@@ -9,48 +9,6 @@ import { pool as database } from "./database.drizzle.js";
 import { parseEmail, parseLegacyReportKey, parseXml, reportKey } from "./parser.js";
 import { report, rptrecord } from "./schema.js";
 
-enum ALLOWED_DISPOSITION {
-  "none",
-  "quarantine",
-  "reject",
-  "unknown",
-}
-
-enum ALLOWED_DKIM_ALIGN {
-  "fail",
-  "pass",
-  "unknown",
-}
-
-enum ALLOWED_DKIMRESULT {
-  "none",
-  "pass",
-  "fail",
-  "neutral",
-  // "softfail",
-  "policy",
-  "temperror",
-  "permerror",
-  "unknown",
-}
-
-enum ALLOWED_SPF_ALIGN {
-  "fail",
-  "pass",
-  "unknown",
-}
-
-enum ALLOWED_SPFRESULT {
-  "none",
-  "neutral",
-  "pass",
-  "fail",
-  "softfail",
-  "temperror",
-  "permerror",
-  "unknown",
-}
-
 export interface DmarcFeedback {
   feedback: {
     policy_published: {
@@ -77,16 +35,20 @@ export interface DmarcFeedback {
   };
 }
 
+type Disposition = (typeof rptrecord.disposition.enumValues)[number];
+
+type DkimAlignment = (typeof rptrecord.dkim_align.enumValues)[number];
+type DkimResult = (typeof rptrecord.dkimresult.enumValues)[number];
 interface DmarcRecord {
   auth_results: {
     dkim?: {
       domain: string;
-      result: ALLOWED_DKIMRESULT;
-      selector: string;
+      result: DkimResult;
+      selector?: string;
     };
     spf: {
       domain: string;
-      result: ALLOWED_SPFRESULT;
+      result: SpfResult;
     };
   };
   identifiers: {
@@ -95,13 +57,15 @@ interface DmarcRecord {
   row: {
     count: number;
     policy_evaluated: {
-      disposition: ALLOWED_DISPOSITION;
-      dkim: ALLOWED_DKIM_ALIGN;
-      spf: ALLOWED_SPF_ALIGN;
+      disposition: Disposition;
+      dkim?: DkimAlignment;
+      spf?: SpfAlignment;
     };
     source_ip: string;
   };
 }
+type SpfAlignment = (typeof rptrecord.spf_align.enumValues)[number];
+type SpfResult = (typeof rptrecord.spfresult.enumValues)[number];
 
 const matchesReportKey = ([domain, org, id]: ReturnType<typeof reportKey>) =>
   and(eq(report.domain, domain), eq(report.org, org), eq(report.reportid, id));
@@ -187,7 +151,6 @@ export const processRecords = async (
     if (ipInfo.kind() === "ipv4") {
       ipv4Records.push({
         disposition: record.row.policy_evaluated.disposition,
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         dkim_align: record.row.policy_evaluated.dkim ?? "unknown",
         dkimdomain: record.auth_results.dkim?.domain ?? null,
         dkimresult: record.auth_results.dkim?.result ?? null,
@@ -196,7 +159,6 @@ export const processRecords = async (
         rcount: record.row.count,
         reason: null,
         serial: reportSerial,
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         spf_align: record.row.policy_evaluated.spf ?? "unknown",
         spfdomain: record.auth_results.spf.domain,
         spfresult: record.auth_results.spf.result,
@@ -204,7 +166,6 @@ export const processRecords = async (
     } else {
       ipv6Records.push({
         disposition: record.row.policy_evaluated.disposition,
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         dkim_align: record.row.policy_evaluated.dkim ?? "unknown",
         dkimdomain: record.auth_results.dkim?.domain ?? null,
         dkimresult: record.auth_results.dkim?.result ?? null,
@@ -213,7 +174,6 @@ export const processRecords = async (
         rcount: record.row.count,
         reason: null,
         serial: reportSerial,
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         spf_align: record.row.policy_evaluated.spf ?? "unknown",
         spfdomain: record.auth_results.spf.domain,
         spfresult: record.auth_results.spf.result,
@@ -223,7 +183,6 @@ export const processRecords = async (
 
   for (const rows of [ipv4Records, ipv6Records]) {
     if (rows.length > 0) {
-      // @ts-expect-error XML result enums are typed as numbers instead of strings.
       await tx.insert(rptrecord).values(rows);
     }
   }
