@@ -117,8 +117,9 @@ export const checkIfAlreadyStored = async (
 export const storeReportInDatabase = async (
   record: DmarcFeedback["feedback"],
   xml: string,
+  tx: Pick<typeof database, "insert">,
 ): Promise<number> => {
-  const [results] = await database.insert(report).values({
+  const [results] = await tx.insert(report).values({
     domain: record.policy_published.domain,
     email: record.report_metadata.email,
     extra_contact_info: record.report_metadata.extra_contact_info,
@@ -138,9 +139,10 @@ export const storeReportInDatabase = async (
 };
 
 export const processRecords = async (
-  reportId: number,
+  reportSerial: number,
   records: DmarcFeedback["feedback"],
-): Promise<boolean> => {
+  tx: Pick<typeof database, "insert">,
+): Promise<void> => {
   const ipv4Records = [];
   const ipv6Records = [];
 
@@ -159,7 +161,7 @@ export const processRecords = async (
         ip: sql`INET_ATON(${record.row.source_ip})`,
         rcount: record.row.count,
         reason: null,
-        serial: reportId,
+        serial: reportSerial,
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         spf_align: record.row.policy_evaluated.spf ?? "unknown",
         spfdomain: record.auth_results.spf.domain,
@@ -176,7 +178,7 @@ export const processRecords = async (
         ip6: sql`INET6_ATON(${record.row.source_ip})`,
         rcount: record.row.count,
         reason: null,
-        serial: reportId,
+        serial: reportSerial,
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         spf_align: record.row.policy_evaluated.spf ?? "unknown",
         spfdomain: record.auth_results.spf.domain,
@@ -188,12 +190,19 @@ export const processRecords = async (
   for (const rows of [ipv4Records, ipv6Records]) {
     if (rows.length > 0) {
       // @ts-expect-error XML result enums are typed as numbers instead of strings.
-      await database.insert(rptrecord).values(rows);
+      await tx.insert(rptrecord).values(rows);
     }
   }
-
-  return true;
 };
+
+async function importReport(xml: string) {
+  const { feedback } = parseXml(xml);
+  if (await checkIfAlreadyStored(feedback.report_metadata.report_id)) return;
+  await database.transaction(async (tx) => {
+    const reportSerial = await storeReportInDatabase(feedback, xml, tx);
+    await processRecords(reportSerial, feedback, tx);
+  });
+}
 
 /* c8 ignore start */
 const index = async (event: AWSLambda.S3Event): Promise<void> => {
@@ -231,17 +240,7 @@ const index = async (event: AWSLambda.S3Event): Promise<void> => {
     }
 
     for (const singleXml of xml) {
-      // Parse the xml
-      const record = parseXml(singleXml);
-
-      // Skip if it's already in the database
-      const isAlreadyInDatabase = await checkIfAlreadyStored(
-        record.feedback.report_metadata.report_id,
-      );
-
-      if (isAlreadyInDatabase) continue;
-      const reportId = await storeReportInDatabase(record.feedback, singleXml);
-      await processRecords(reportId, record.feedback);
+      await importReport(singleXml);
     }
   }
 };
