@@ -1,15 +1,11 @@
 {
   "$schema": "https://json.schemastore.org/tsconfig",
   "display": "Base Default TSConfig",
-  "extends": ["@tsconfig/node22/tsconfig", "@tsconfig/strictest/tsconfig"],
+  "extends": ["@tsconfig/node26/tsconfig", "@tsconfig/strictest/tsconfig"],
   "compilerOptions": {
-    /* Base Options */
-    "target": "ES2022",
-
+    "types": ["node", "aws-lambda"],
     "declaration": true,
     "declarationMap": true,
-
-    /* Strictness */
     "exactOptionalPropertyTypes": false,
     "noPropertyAccessFromIndexSignature": false,
     "noUnusedLocals": false,

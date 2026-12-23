@@ -144,10 +144,7 @@ export const processRecords = async (
   const ipv4Records = [];
   const ipv6Records = [];
 
-  const payloads =
-    Symbol.iterator in records.record ? records.record : [records.record];
-
-  for (const record of payloads) {
+  for (const record of [records.record].flat()) {
     // console.log(`Processing ${JSON.stringify(record)}`);
 
     const ipInfo = ipaddr.parse(record.row.source_ip);
@@ -188,18 +185,12 @@ export const processRecords = async (
     }
   }
 
-  const queries = [
-    ipv4Records.length > 0
-      ? // @ts-expect-error it works, i think this is from the enums
-        await database.insert(rptrecord).values(ipv4Records)
-      : undefined,
-    ipv6Records.length > 0
-      ? // @ts-expect-error it works, i think this is from the enums
-        await database.insert(rptrecord).values(ipv6Records)
-      : undefined,
-  ];
-
-  await Promise.allSettled(queries);
+  for (const rows of [ipv4Records, ipv6Records]) {
+    if (rows.length > 0) {
+      // @ts-expect-error XML result enums are typed as numbers instead of strings.
+      await database.insert(rptrecord).values(rows);
+    }
+  }
 
   return true;
 };
@@ -248,15 +239,9 @@ const index = async (event: AWSLambda.S3Event): Promise<void> => {
         record.feedback.report_metadata.report_id,
       );
 
-      if (!isAlreadyInDatabase) {
-        // Insert the Report
-        const reportId = storeReportInDatabase(record.feedback, singleXml);
-
-        // Process the Records
-        const records = processRecords(await reportId, record.feedback);
-
-        await records;
-      }
+      if (isAlreadyInDatabase) continue;
+      const reportId = await storeReportInDatabase(record.feedback, singleXml);
+      await processRecords(reportId, record.feedback);
     }
   }
 };
