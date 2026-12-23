@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, expectTypeOf, test, vi } from "vitest";
 
 import { getStringFromS3 } from "../src/aws.s3.js";
 import processMail from "../src/index.js";
@@ -69,6 +69,13 @@ test("skips only the matching domain, organization and report ID", async () => {
   expect(lookup?.[0].sql).toMatch(reportKey);
   expect(lookup?.[1]).toEqual([expect.any(String), "google.com", expect.any(String)]);
   expect(statements()).not.toContain("insert");
+});
+
+test("models policy dispositions as database strings, not numeric enums", () => {
+  type Records = ReturnType<typeof parseXml>["feedback"]["record"];
+  type Row = Exclude<Records, unknown[]>["row"];
+  expectTypeOf<NonNullable<Row["policy_evaluated"]["disposition"]>>()
+    .toEqualTypeOf<"none" | "quarantine" | "reject" | "unknown">();
 });
 
 test("keeps leading zeroes in opaque report IDs", () => {
