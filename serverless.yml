@@ -10,7 +10,6 @@ provider:
     DB_HOST: ${env:DB_HOST}
     DB_USER: ${env:DB_USER}
     DB_PASS: ${env:DB_PASS}
-    NODE_ENV: ${self:custom.nodeEnv.${sls:stage}, 'development'}
     NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
   timeout: 300
   iam:
@@ -21,8 +20,6 @@ provider:
           Resource: arn:aws:s3:::${self:custom.bucket}/*
 
 custom:
-  nodeEnv:
-    prod: production
   bucket: ${env:DMARC_BUCKET}
   events:
     disabled: []
