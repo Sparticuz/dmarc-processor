@@ -7,4 +7,4 @@ const xmlparser = new XMLParser();
 
 export const parseEmail = async (mime: string) => simpleParser(mime, {});
 export const parseXml = (xmlString: string): DmarcFeedback =>
-  xmlparser.parse(xmlString) as unknown as DmarcFeedback;
+  xmlparser.parse(xmlString) as DmarcFeedback;

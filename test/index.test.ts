@@ -1,80 +1,57 @@
-import { sql } from "drizzle-orm";
-import { type ParsedMail } from "mailparser";
 import { readFile } from "node:fs/promises";
-import { beforeAll, expect, test } from "vitest";
+import { gunzipSync } from "node:zlib";
+import { beforeEach, expect, test, vi } from "vitest";
 
-import { compressString, gunzipFile, unzipFile } from "../src/compression.js";
-import { pool } from "../src/database.drizzle.js";
-import {
-  checkIfAlreadyStored,
-  processRecords,
-  storeReportInDatabase,
-  type DmarcFeedback,
-} from "../src/index.js";
-import { parseEmail, parseXml } from "../src/parser.js";
+import { getStringFromS3 } from "../src/aws.s3.js";
+import processMail from "../src/index.js";
+import { report, rptrecord } from "../src/schema.js";
 
-const gzipMime = readFile("./test/payloads/gzipMime");
-const zipMime = readFile("./test/payloads/zipMime");
-
-let email: ParsedMail;
-let xml: string[];
-
-beforeAll(async () => {
-  const truncate = `TRUNCATE report; TRUNCATE rptrecord;
-     INSERT INTO report (serial, domain, org, reportid) VALUES (1, 'test', 'test', 'test')`;
-  await pool.execute(sql.raw(truncate));
+const { insert, values, where } = vi.hoisted(() => {
+  const values = vi.fn();
+  return { insert: vi.fn(() => ({ values })), values, where: vi.fn() };
 });
 
-test("parseEmail", async () => {
-  const gzipContent = await gzipMime;
-  email = await parseEmail(gzipContent.toString());
-  const reply = email.inReplyTo;
-  expect(reply).toBe("<1692529091.356936@dmarc.yahoo.com>");
+vi.mock("../src/aws.s3.js", () => ({ getStringFromS3: vi.fn() }));
+vi.mock("../src/database.drizzle.js", () => ({
+  pool: { insert, select: () => ({ from: () => ({ where }) }) },
+}));
+
+const event = {
+  Records: [{ s3: { bucket: { name: "fixture-bucket" }, object: { key: "fixture" } } }],
+} as AWSLambda.S3Event;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  where.mockResolvedValue([]);
+  values.mockResolvedValue([{ insertId: 42 }]);
 });
 
-test("gzip", async () => {
-  const attachment = email.attachments[0];
-  if (attachment) {
-    const gunzippedFile = await gunzipFile(attachment.content);
-    xml = [gunzippedFile];
-  } else {
-    xml = [];
-  }
-  expect(xml.length > 0).toBe(true);
+test.each([
+  ["gzip", readFile("test/payloads/gzipMime", "utf8"), "Yahoo"],
+  ["zip", readFile("test/payloads/zipMime", "utf8"), "google.com"],
+])("processes a %s fixture through the S3 handler", async (_format, fixture, org) => {
+  vi.mocked(getStringFromS3).mockResolvedValue(await fixture);
+
+  await processMail(event);
+
+  expect(getStringFromS3).toHaveBeenCalledExactlyOnceWith("fixture-bucket", "fixture");
+  expect(insert).toHaveBeenNthCalledWith(1, report);
+  expect(insert).toHaveBeenNthCalledWith(2, rptrecord);
+  expect(values).toHaveBeenNthCalledWith(1, expect.objectContaining({ org }));
+  expect(values).toHaveBeenNthCalledWith(
+    2,
+    expect.arrayContaining([expect.objectContaining({ serial: 42 })]),
+  );
+  const stored = values.mock.calls[0]?.[0] as { raw_xml: string };
+  expect(gunzipSync(Buffer.from(stored.raw_xml, "base64")).toString()).toContain("<feedback>");
 });
 
-test("zip", async () => {
-  const zipContent = await zipMime;
-  const email = await parseEmail(zipContent.toString());
-  const attachment = email.attachments[0];
-  xml = attachment ? await unzipFile(attachment.content) : [];
-  expect(xml.length > 0).toBe(true);
-});
+test("does not write a report already found by the database lookup", async () => {
+  vi.mocked(getStringFromS3).mockResolvedValue(await readFile("test/payloads/zipMime", "utf8"));
+  where.mockResolvedValue([{ serial: 42 }]);
 
-let parsed: DmarcFeedback;
-test("parse xml", () => {
-  parsed = xml[0] ? parseXml(xml[0]) : parseXml("<xml></xml>");
-  expect(parsed.feedback.report_metadata.org_name).toBe("google.com");
-});
+  await processMail(event);
 
-test("check if already stored", async () => {
-  const bool = await checkIfAlreadyStored("test");
-  expect(bool).toBeTruthy();
-});
-
-let compressedXml = "";
-test("compress xml", async () => {
-  compressedXml = xml[0] ? await compressString(xml[0]) : "";
-  expect(compressedXml.length).toBeGreaterThan(0);
-});
-
-let reportid: number;
-test("store report", async () => {
-  reportid = await storeReportInDatabase(parsed.feedback, compressedXml);
-  expect(reportid).toBeGreaterThan(0);
-});
-
-test("records", async () => {
-  const bool = await processRecords(reportid, parsed.feedback);
-  expect(bool).toBeTruthy();
+  expect(where).toHaveBeenCalledOnce();
+  expect(insert).not.toHaveBeenCalled();
 });

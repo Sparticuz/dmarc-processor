@@ -2,35 +2,43 @@ service: dmarc-processor
 
 provider:
   name: aws
-  runtime: nodejs22.x
+  runtime: nodejs26.x
   stage: dev
   region: us-east-1
   logRetentionInDays: 30
   environment:
-    DB_HOST: ${ssm:/api/sql/host}
-    DB_USER: ${ssm:/api/sql/user}
-    DB_PASS: ${ssm:/api/sql/pass}
-    NODE_ENV: ${self:custom.nodeEnv.${opt:stage, self:provider.stage}}
+    DB_HOST: ${env:DB_HOST}
+    DB_USER: ${env:DB_USER}
+    DB_PASS: ${env:DB_PASS}
+    NODE_ENV: ${self:custom.nodeEnv.${sls:stage}, 'development'}
+    NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
   timeout: 300
   iam:
     role:
       statements:
         - Effect: Allow
-          Action:
-            - s3:*
+          Action: s3:GetObject
           Resource: arn:aws:s3:::${self:custom.bucket}/*
 
 custom:
   nodeEnv:
     prod: production
-    dev: development
-  bucket: dazser-dmarc
-
-functions:
-  postprocess:
-    handler: dist/index.default
-    events:
+  bucket: ${env:DMARC_BUCKET}
+  events:
+    disabled: []
+    prod:
       - s3:
           bucket: ${self:custom.bucket}
           event: s3:ObjectCreated:*
           existing: true
+
+package:
+  patterns:
+    - "!.env*"
+    - "!coverage/**"
+    - "!test/**"
+
+functions:
+  postprocess:
+    handler: dist/index.default
+    events: ${self:custom.events.${sls:stage}, self:custom.events.disabled}
