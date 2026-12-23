@@ -195,11 +195,16 @@ export const processRecords = async (
 
 async function importReport(xml: string) {
   const { feedback } = parseXml(xml);
-  if (await checkIfAlreadyStored(feedback) || await isStoredUnderLegacyKey(feedback, xml)) return;
-  await database.transaction(async (tx) => {
-    const reportSerial = await storeReportInDatabase(feedback, xml, tx);
-    await processRecords(reportSerial, feedback, tx);
-  });
+  try {
+    if (await checkIfAlreadyStored(feedback) || await isStoredUnderLegacyKey(feedback, xml)) return;
+    await database.transaction(async (tx) => {
+      const reportSerial = await storeReportInDatabase(feedback, xml, tx);
+      await processRecords(reportSerial, feedback, tx);
+    });
+  } catch {
+    // Drizzle errors include bound report data. Never attach the original error to Lambda logs.
+    throw new Error("DMARC database operation failed");
+  }
 }
 
 /* c8 ignore start */

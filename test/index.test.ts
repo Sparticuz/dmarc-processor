@@ -120,6 +120,17 @@ test("keeps leading zeroes in opaque report IDs", () => {
   expect(feedback.report_metadata.report_id).toBe("000123");
 });
 
+test.each(["select", "insert into `report`"])("redacts %s errors at the Lambda boundary", async (prefix) => {
+  query.mockImplementation(({ sql }) => {
+    if (sql.startsWith(prefix)) throw new Error("private database details");
+    return [[]];
+  });
+  const failure = processMail(event);
+  await expect(failure).rejects.toHaveProperty("message", "DMARC database operation failed");
+  await expect(failure).rejects.not.toHaveProperty("cause");
+  await expect(failure).rejects.not.toHaveProperty("params");
+});
+
 const reportXml = (id: string) => `<feedback>
   <report_metadata><org_name>Example</org_name><report_id>${id}</report_id>
     <date_range><begin>1700000000</begin><end>1700001000</end></date_range>
@@ -159,7 +170,7 @@ test.each([
 
   const result = await Promise.allSettled([processMail(event)]);
   expect(result).toEqual(outcome === "reject"
-    ? [{ reason: new Error("Cannot verify legacy DMARC report identity"), status: "rejected" }]
+    ? [{ reason: new Error("DMARC database operation failed"), status: "rejected" }]
     : [{ status: "fulfilled", value: undefined }]);
   const lookups = query.mock.calls.filter(([{ sql }]) => sql.startsWith("select"));
   const fallback = incoming === "123" ? [] : [["example.test", "Example", "123", 2]];
@@ -188,7 +199,7 @@ test("rolls back a failed detail write and commits the report on retry", async (
     if (sql.startsWith("insert into `rptrecord`")) throw new Error("detail failed");
     return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
   });
-  await expect(processMail(event)).rejects.toMatchObject({ cause: new Error("detail failed") });
+  await expect(processMail(event)).rejects.toThrow("DMARC database operation failed");
   expect(statements()).toEqual(["select", "begin", "insert", "insert", "rollback"]);
   expect(release).toHaveBeenCalledOnce();
   query.mockClear().mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 43 }]);
