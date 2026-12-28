@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 // This is actually a package name
 // eslint-disable-next-line n/no-missing-import
 import ipaddr from "ipaddr.js";
@@ -104,12 +104,16 @@ interface DmarcRecord {
 }
 
 export const checkIfAlreadyStored = async (
-  reportid: string,
+  { policy_published, report_metadata }: DmarcFeedback["feedback"],
 ): Promise<boolean> => {
   const result = await database
-    .select()
+    .select({ serial: report.serial })
     .from(report)
-    .where(eq(report.reportid, reportid));
+    .where(and(
+      eq(report.domain, policy_published.domain),
+      eq(report.org, report_metadata.org_name),
+      eq(report.reportid, report_metadata.report_id),
+    ));
 
   return result.length > 0;
 };
@@ -197,7 +201,7 @@ export const processRecords = async (
 
 async function importReport(xml: string) {
   const { feedback } = parseXml(xml);
-  if (await checkIfAlreadyStored(feedback.report_metadata.report_id)) return;
+  if (await checkIfAlreadyStored(feedback)) return;
   await database.transaction(async (tx) => {
     const reportSerial = await storeReportInDatabase(feedback, xml, tx);
     await processRecords(reportSerial, feedback, tx);

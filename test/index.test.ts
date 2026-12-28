@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 import { getStringFromS3 } from "../src/aws.s3.js";
 import processMail from "../src/index.js";
+import { parseXml } from "../src/parser.js";
 
 const { query, release } = vi.hoisted(() => ({
   query: vi.fn<({ sql }: { sql: string }, parameters: unknown[]) => unknown>(),
@@ -51,12 +52,28 @@ test.each([
   const raw = header?.[1].find((v) => typeof v === "string" && v.startsWith("H4sI"));
   const xml = gunzipSync(Buffer.from(String(raw), "base64")).toString();
   expect(xml).toContain("<feedback>");
+  const { feedback } = parseXml(xml);
+  expect(query.mock.calls[0]?.[1]).toEqual([
+    feedback.policy_published.domain,
+    org,
+    feedback.report_metadata.report_id,
+  ]);
 });
 
-test("skips reports found by the database lookup", async () => {
+const reportKey = /`domain` = \? and .*`org` = \? and .*`reportid` = \?/;
+
+test("skips only the matching domain, organization and report ID", async () => {
   query.mockImplementation(({ sql }) => sql.startsWith("select") ? [[[42]]] : [{}]);
   await processMail(event);
-  expect(statements()).toEqual(["select"]);
+  const lookup = query.mock.calls.find(([{ sql }]) => sql.startsWith("select"));
+  expect(lookup?.[0].sql).toMatch(reportKey);
+  expect(lookup?.[1]).toEqual([expect.any(String), "google.com", expect.any(String)]);
+  expect(statements()).not.toContain("insert");
+});
+
+test("keeps leading zeroes in opaque report IDs", () => {
+  const { feedback } = parseXml("<feedback><report_metadata><report_id>000123</report_id></report_metadata></feedback>");
+  expect(feedback.report_metadata.report_id).toBe("000123");
 });
 
 test("rolls back a failed detail write and commits the report on retry", async () => {
