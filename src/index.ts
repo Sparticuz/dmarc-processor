@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, sql } from "drizzle-orm";
 // This is actually a package name
 // eslint-disable-next-line n/no-missing-import
 import ipaddr from "ipaddr.js";
@@ -161,18 +161,42 @@ export const processRecords = async (
   await tx.insert(rptrecord).values(rows);
 };
 
+// Never log driver messages, SQL, parameters or arbitrary error codes.
+const safeDatabaseCodes = new Set([
+  "CERT_HAS_EXPIRED", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "ER_ACCESS_DENIED_ERROR",
+  "ER_BAD_DB_ERROR", "ER_BAD_FIELD_ERROR", "ER_BAD_NULL_ERROR", "ER_CON_COUNT_ERROR",
+  "ER_DATA_TOO_LONG", "ER_DUP_ENTRY", "ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT",
+  "ER_NO_SUCH_TABLE", "ER_SECURE_TRANSPORT_REQUIRED", "ERR_TLS_CERT_ALTNAME_INVALID",
+  "ETIMEDOUT", "HANDSHAKE_SSL_ERROR", "PROTOCOL_CONNECTION_LOST",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
 async function importReport(xml: string) {
   const { feedback } = parseXml(xml);
+  let operation = "lookup";
   try {
     if (await checkIfAlreadyStored(feedback)) return;
+    operation = "connection";
     await database.transaction(async (tx) => {
+      operation = "report insertion";
       const reportSerial = await storeReportInDatabase(feedback, xml, tx);
+      operation = "record insertion";
       await processRecords(reportSerial, feedback, tx);
+      operation = "commit";
     });
-  } catch {
-    // Drizzle errors include bound report data. Never attach the original error to Lambda logs.
-    throw new Error("DMARC database operation failed");
+  } catch (error) {
+    throw sanitizedDatabaseError(operation, error);
   }
+}
+
+function sanitizedDatabaseError(operation: string, error: unknown) {
+  const driver = error instanceof DrizzleQueryError ? error.cause : error;
+  const code = driver instanceof Error && "code" in driver ? driver.code : undefined;
+  const safeCode = typeof code === "string" && safeDatabaseCodes.has(code) ? code : "UNKNOWN";
+  const query = error instanceof DrizzleQueryError ? error.query : undefined;
+  if (query === "begin" || query === "rollback") operation = query;
+  if (safeCode === "ER_SECURE_TRANSPORT_REQUIRED") operation = "connection";
+  return new Error(`DMARC database ${operation} failed: ${safeCode}`);
 }
 
 /* c8 ignore start */
