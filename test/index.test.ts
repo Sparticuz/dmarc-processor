@@ -3,8 +3,9 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { beforeEach, expect, expectTypeOf, test, vi } from "vitest";
 
 import { getStringFromS3 } from "../src/aws.s3.js";
+import { unzipFile } from "../src/compression.js";
 import processMail from "../src/index.js";
-import { parseXml } from "../src/parser.js";
+import { parseEmail, parseXml } from "../src/parser.js";
 
 const { query, release } = vi.hoisted(() => ({
   query: vi.fn<({ sql }: { sql: string }, parameters: unknown[]) => unknown>(),
@@ -58,6 +59,42 @@ test.each([
     org,
     feedback.report_metadata.report_id,
   ]);
+});
+
+test("commits both reports when a ZIP follows a gzip attachment", async () => {
+  const parts = ["Content-Type: multipart/mixed; boundary=fixture", ""];
+  const fixtures = await Promise.all([
+    readFile("test/payloads/gzipMime", "utf8"),
+    readFile("test/payloads/zipMime", "utf8"),
+  ]);
+  for (const fixture of fixtures) {
+    const mail = await parseEmail(fixture);
+    for (const attachment of mail.attachments) {
+      parts.push("--fixture", `Content-Type: ${attachment.contentType}`,
+        "Content-Disposition: attachment", "Content-Transfer-Encoding: base64", "",
+        attachment.content.toString("base64"));
+    }
+  }
+  parts.push("--fixture--", "");
+  vi.mocked(getStringFromS3).mockResolvedValue(parts.join("\r\n"));
+  await processMail(event);
+  const headers = query.mock.calls.filter(([{ sql }]) => sql.startsWith("insert into `report`"));
+  expect(headers.map(([, values]) => values)).toEqual([
+    expect.arrayContaining(["Yahoo"]), expect.arrayContaining(["google.com"]),
+  ]);
+  expect(statements().filter((statement) => statement === "commit")).toHaveLength(2);
+});
+
+test("unpacks ZIP files without returning directory entries", async () => {
+  // ZIP with an explicit test/ directory followed by a file containing <feedback/>.
+  const archive = Buffer.from(
+    "UEsDBAoAAAAAAIlql10AAAAAAAAAAAAAAAAFAAAAdGVzdC9QSwMELQAIAAgAOGuXXQAAAAD/////////" +
+    "/wEAFAAtAQAQAAAAAAAAAAAAAAAAAAAAAACzSUtNTUlKTM7WtwMAUEsHCIS3CjsNAAAAAAAAAAsAAAAA" +
+    "AAAAUEsBAh4DCgAAAAAAiWqXXQAAAAAAAAAAAAAAAAUAAAAAAAAAAAAQAO1BAAAAAHRlc3QvUEsBAh4D" +
+    "LQAIAAgAOGuXXYS3CjsNAAAACwAAAAEAAAAAAAAAAQAAALARIwAAAC1QSwUGAAAAAAIAAgBiAAAAewAA" +
+    "AAAA", "base64",
+  );
+  await expect(unzipFile(archive)).resolves.toEqual(["<feedback/>"]);
 });
 
 const reportKey = /`domain` = \? and .*`org` = \? and .*`reportid` = \?/;
