@@ -7,7 +7,8 @@ import { unzipFile } from "../src/compression.js";
 import processMail from "../src/index.js";
 import { parseEmail, parseXml } from "../src/parser.js";
 
-const { query, release } = vi.hoisted(() => ({
+const { getConnection, query, release } = vi.hoisted(() => ({
+  getConnection: vi.fn(),
   query: vi.fn<({ sql }: { sql: string }, parameters: unknown[]) => unknown>(),
   release: vi.fn(),
 }));
@@ -15,7 +16,7 @@ const { query, release } = vi.hoisted(() => ({
 vi.mock("../src/aws.s3.js", () => ({ getStringFromS3: vi.fn() }));
 vi.mock("mysql2/promise", () => ({
   createPool: () => ({
-    getConnection: () => ({ query, release }),
+    getConnection,
     query: (options: { sql: string }, parameters: unknown[]) => {
       if (!options.sql.startsWith("select")) throw new Error("write outside transaction");
       return query(options, parameters);
@@ -31,6 +32,7 @@ const statements = () => query.mock.calls.map(([{ sql }]) => sql.split(" ", 1)[0
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  getConnection.mockResolvedValue({ query, release });
   vi.mocked(getStringFromS3).mockResolvedValue(await readFile("test/payloads/zipMime", "utf8"));
   query.mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 42 }]);
 });
@@ -131,12 +133,41 @@ test("keeps leading zeroes in opaque report IDs", () => {
   expect(feedback.report_metadata.report_id).toBe("000123");
 });
 
+test.each([
+  ["select", "ER_ACCESS_DENIED_ERROR", "lookup failed: ER_ACCESS_DENIED_ERROR"],
+  ["select", "ER_SECURE_TRANSPORT_REQUIRED", "connection failed: ER_SECURE_TRANSPORT_REQUIRED"],
+  ["insert into `report`", "ER_DUP_ENTRY", "report insertion failed: ER_DUP_ENTRY"],
+  ["insert into `rptrecord`", "ER_DATA_TOO_LONG", "record insertion failed: ER_DATA_TOO_LONG"],
+  ["begin", "ER_LOCK_WAIT_TIMEOUT", "begin failed: ER_LOCK_WAIT_TIMEOUT"],
+  ["commit", "ECONNRESET", "commit failed: ECONNRESET"],
+  ["rollback", "ECONNRESET", "rollback failed: ECONNRESET"],
+  ["select", "ER_PRIVATE_REPORT_DATA", "lookup failed: UNKNOWN"],
+])("redacts %s errors with code %s at the Lambda boundary", async (prefix, code, expected) => {
+  query.mockImplementation(({ sql }) => {
+    if (prefix === "rollback" && sql.startsWith("insert")) throw new Error("private write failure");
+    if (sql.startsWith(prefix)) throw Object.assign(new Error("private database details"), { code, sql });
+    return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
+  });
+  const failure = processMail(event);
+  await expect(failure).rejects.toHaveProperty("message", `DMARC database ${expected}`);
+  await expect(failure).rejects.not.toHaveProperty("cause");
+  await expect(failure).rejects.not.toHaveProperty("params");
+  await expect(failure).rejects.not.toHaveProperty("query");
+  await expect(failure).rejects.not.toHaveProperty("sql");
+});
+
+test("sanitizes direct pool connection failures", async () => {
+  getConnection.mockRejectedValueOnce(Object.assign(new Error("private host"), { code: "ECONNREFUSED" }));
+  await expect(processMail(event)).rejects.toHaveProperty("message", "DMARC database connection failed: ECONNREFUSED");
+  expect(statements()).toEqual(["select"]);
+});
+
 test("rolls back a failed detail write and commits the report on retry", async () => {
   query.mockImplementation(({ sql }) => {
     if (sql.startsWith("insert into `rptrecord`")) throw new Error("detail failed");
     return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
   });
-  await expect(processMail(event)).rejects.toMatchObject({ cause: new Error("detail failed") });
+  await expect(processMail(event)).rejects.toThrow("DMARC database record insertion failed: UNKNOWN");
   expect(statements()).toEqual(["select", "begin", "insert", "insert", "rollback"]);
   expect(release).toHaveBeenCalledOnce();
   query.mockClear().mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 43 }]);
