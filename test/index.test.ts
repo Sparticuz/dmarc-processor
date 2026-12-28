@@ -131,12 +131,23 @@ test("keeps leading zeroes in opaque report IDs", () => {
   expect(feedback.report_metadata.report_id).toBe("000123");
 });
 
+test.each(["select", "insert into `report`"])("redacts %s errors at the Lambda boundary", async (prefix) => {
+  query.mockImplementation(({ sql }) => {
+    if (sql.startsWith(prefix)) throw new Error("private database details");
+    return [[]];
+  });
+  const failure = processMail(event);
+  await expect(failure).rejects.toHaveProperty("message", "DMARC database operation failed");
+  await expect(failure).rejects.not.toHaveProperty("cause");
+  await expect(failure).rejects.not.toHaveProperty("params");
+});
+
 test("rolls back a failed detail write and commits the report on retry", async () => {
   query.mockImplementation(({ sql }) => {
     if (sql.startsWith("insert into `rptrecord`")) throw new Error("detail failed");
     return sql.startsWith("select") ? [[]] : [{ insertId: 42 }];
   });
-  await expect(processMail(event)).rejects.toMatchObject({ cause: new Error("detail failed") });
+  await expect(processMail(event)).rejects.toThrow("DMARC database operation failed");
   expect(statements()).toEqual(["select", "begin", "insert", "insert", "rollback"]);
   expect(release).toHaveBeenCalledOnce();
   query.mockClear().mockImplementation(({ sql }) => sql.startsWith("select") ? [[]] : [{ insertId: 43 }]);
